@@ -1,0 +1,37 @@
+<!doctype html><meta charset="utf-8"><title>Local Gecko wheel benchmark</title>
+<style>
+body{margin:0;height:50000px;background:repeating-linear-gradient(#151515,#fafafa 130px,#151515 263px);font:18px system-ui}
+h1{position:fixed;top:24px;left:36px;margin:0;padding:9px;background:#252525;color:#fff}
+</style><h1>Gecko wheel benchmark</h1>
+<script>
+window.results=[];
+window.arm=(label,smoothCall=false)=>{
+ window.scrollTo({top:0,behavior:'instant'});
+ let t0, lastFrame, old=0, lastChange, frames=[], moves=[], wheel=0, recent;
+ let complete=false, focused;
+ if(smoothCall)setTimeout(()=>{wheel=0;focused=document.hasFocus();recent=performance.now();performance.mark(label+"-BEGIN");window.scrollTo({top:710,behavior:"smooth"});},60);
+ addEventListener('wheel', e=>{if(complete)return; focused=document.hasFocus(); if(!wheel)performance.mark(label+'-BEGIN'); wheel++;recent=performance.now();},{passive:true});
+ function sample(t) {
+  if(wheel || (smoothCall && recent!==undefined)) {
+   t0 ??= t;
+   if(lastFrame!==undefined)frames.push(t-lastFrame);
+   lastFrame=t;
+   if(scrollY!==old) {
+    if(lastChange!==undefined)moves.push(t-lastChange);
+    lastChange=t;
+   }
+   if(performance.now()-recent>700) {
+    complete=true;
+    performance.mark(label+'-END');
+    const stat=a=>{const z=a.slice().sort((x,y)=>x-y);return {n:a.length,median:z[Math.floor(.5*z.length)],p95:z[Math.floor(.95*z.length)]}};
+    results.push({label,wheel,focused,smoothCall,distance:scrollY,frames:stat(frames),moves:stat(moves)});
+    document.title=label+': scroll median '+results.at(-1).moves.median?.toFixed(2)+' ms';
+    return;
+   }
+  }
+  old=scrollY;
+  requestAnimationFrame(sample);
+ }
+ requestAnimationFrame(sample);
+};
+</script>

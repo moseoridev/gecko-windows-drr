@@ -1,0 +1,143 @@
+diff --git a/gfx/thebes/gfxWindowsPlatform.cpp b/gfx/thebes/gfxWindowsPlatform.cpp
+index e1beb6e103..da4948ba5b 100644
+--- a/gfx/thebes/gfxWindowsPlatform.cpp
++++ b/gfx/thebes/gfxWindowsPlatform.cpp
+@@ -27,10 +27,12 @@
+ #include "gfxUserFontSet.h"
+ #include "imgLoader.h"
+ #include "mozilla/Components.h"
++#include "mozilla/Maybe.h"
+ #include "mozilla/Preferences.h"
+ #include "mozilla/ProfilerLabels.h"
+ #include "mozilla/ProfilerMarkers.h"
+ #include "mozilla/ProfilerThreadSleep.h"
++#include "mozilla/ScopeExit.h"
+ #include "mozilla/Sprintf.h"
+ #include "mozilla/StaticPrefs_gfx.h"
+ #include "mozilla/WindowsVersion.h"
+@@ -1609,7 +1611,10 @@ class D3DVsyncSource final : public VsyncSource {
+     return mVsyncEnabled;
+   }
+ 
+-  virtual TimeDuration GetVsyncRate() override { return mVsyncRate; }
++  TimeDuration GetVsyncRate() override {
++    const uint32_t periodUs = mDrrPeriodUs;
++    return periodUs ? TimeDuration::FromMicroseconds(periodUs) : mVsyncRate;
++  }
+ 
+   void ScheduleSoftwareVsync(TimeStamp aVsyncTimestamp) {
+     MOZ_ASSERT(IsInVsyncThread());
+@@ -1690,6 +1695,26 @@ class D3DVsyncSource final : public VsyncSource {
+     MOZ_ASSERT(IsInVsyncThread());
+     MOZ_ASSERT(sizeof(int64_t) == sizeof(QPC_TIME));
+ 
++    WaitForCompositorClock waitForClock = nullptr;
++    if (StaticPrefs::gfx_vsync_windows_drr_enabled() &&
++        !StaticPrefs::gfx_vsync_force_disable_waitforvblank()) {
++      if (mDCompModule.isNothing()) {
++        mDCompModule.emplace(LoadLibrarySystem32(L"dcomp.dll"));
++        if (*mDCompModule) {
++          mWaitForCompositorClock =
++              reinterpret_cast<WaitForCompositorClock>(GetProcAddress(
++                  *mDCompModule, "DCompositionWaitForCompositorClock"));
++        }
++      }
++      waitForClock = mWaitForCompositorClock;
++    }
++
++    auto clearDrrRate = MakeScopeExit([&] {
++      if (waitForClock) {
++        mDrrPeriodUs = 0;
++      }
++    });
++    TimeStamp previousClockTick;
+     TimeStamp vsync = TimeStamp::Now();
+     mPrevVsync = TimeStamp();
+     TimeStamp flushTime = TimeStamp::Now();
+@@ -1703,7 +1728,47 @@ class D3DVsyncSource final : public VsyncSource {
+       // Large parts of gecko assume that the refresh driver timestamp
+       // must be <= Now() and cannot be in the future.
+       MOZ_ASSERT(vsync <= TimeStamp::Now());
+-      NotifyVsync(vsync, vsync + mVsyncRate);
++      NotifyVsync(vsync, vsync + (waitForClock ? GetVsyncRate() : mVsyncRate));
++
++      if (waitForClock) {
++        const TimeStamp waitStart = TimeStamp::Now();
++        if (mRetryCompositorClockAt.IsNull() ||
++            waitStart >= mRetryCompositorClockAt) {
++          constexpr DWORD kClockTimeoutMs = 100;
++          DWORD status;
++          {
++            AUTO_PROFILER_THREAD_SLEEP;
++            AUTO_PROFILER_MARKER_UNTYPED("DCompositionWaitForCompositorClock",
++                                         GRAPHICS_VSync, {});
++            status = waitForClock(0, nullptr, kClockTimeoutMs);
++          }
++          if (!mVsyncEnabled) {
++            return;
++          }
++
++          const TimeStamp tick = TimeStamp::Now();
++          if (status == 0 && (tick - waitStart).ToMilliseconds() >= 1.0) {
++            if (!previousClockTick.IsNull()) {
++              const double periodUs =
++                  (tick - previousClockTick).ToMicroseconds();
++              if (periodUs >= 2000 && periodUs <= 25000) {
++                mDrrPeriodUs = static_cast<uint32_t>(periodUs);
++              }
++            }
++            previousClockTick = tick;
++            vsync = tick;
++            continue;
++          }
++
++          // Use the usual pacing until the clock can be probed again, even
++          // when the software fallback reschedules VBlankLoop.
++          mRetryCompositorClockAt =
++              tick + TimeDuration::FromMilliseconds(kClockTimeoutMs);
++          previousClockTick = TimeStamp();
++          mDrrPeriodUs = 0;
++          mPrevVsync = TimeStamp();
++        }
++      }
+ 
+       HRESULT hr = E_FAIL;
+       if (!StaticPrefs::gfx_vsync_force_disable_waitforvblank()) {
+@@ -1746,7 +1811,8 @@ class D3DVsyncSource final : public VsyncSource {
+       if ((flushDiff > longVBlank) || mPrevVsync.IsNull()) {
+         // Our vblank took longer than 2 intervals, readjust our timestamps
+         PROFILER_MARKER_UNTYPED("LongVBlank", GRAPHICS_VSync);
+-        vsync = GetVBlankTime();
++        const TimeStamp adjustedVsync = GetVBlankTime();
++        vsync = waitForClock && adjustedVsync <= vsync ? now : adjustedVsync;
+         mPrevVsync = vsync;
+       } else {
+         // Instead of giving the actual vsync time, a constant interval
+@@ -1809,6 +1875,11 @@ class D3DVsyncSource final : public VsyncSource {
+   base::Thread* mVsyncThread;
+   TimeDuration mVsyncRate;
+   Atomic<bool> mVsyncEnabled;
++  Atomic<uint32_t, Relaxed> mDrrPeriodUs{0};
++  using WaitForCompositorClock = DWORD(WINAPI*)(UINT, const HANDLE*, DWORD);
++  Maybe<nsModuleHandle> mDCompModule;
++  WaitForCompositorClock mWaitForCompositorClock = nullptr;
++  TimeStamp mRetryCompositorClockAt;
+ 
+   HMONITOR mWaitVBlankMonitor;
+   RefPtr<IDXGIOutput> mWaitVBlankOutput;
+diff --git a/modules/libpref/init/StaticPrefList.yaml b/modules/libpref/init/StaticPrefList.yaml
+index 20adc60040..8dda5b3474 100644
+--- a/modules/libpref/init/StaticPrefList.yaml
++++ b/modules/libpref/init/StaticPrefList.yaml
+@@ -8379,6 +8379,11 @@
+   value: 10
+   mirror: once
+ 
++- name: gfx.vsync.windows-drr.enabled
++  type: RelaxedAtomicBool
++  value: false
++  mirror: always
++
+ - name: gfx.vsync.force-disable-waitforvblank
+   type: RelaxedAtomicBool
+   value: false
